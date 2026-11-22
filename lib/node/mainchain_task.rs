@@ -219,24 +219,34 @@ where
             else {
                 return Ok(false);
             };
+            // A batch runs back from the block asked for, usually far past the last block this node has
+            // stored. Keep only the blocks it lacks: each one kept costs a read of the whole L1 block for the
+            // game, so keeping the batch would read every block since the game began on each new L1 block.
+            let mut reached_stored = false;
             {
-                let (current_header, _) = block_infos_resp.last();
-                current_block_hash = current_header.prev_block_hash;
-                current_height = current_header.height.checked_sub(1);
+                let rotxn = env.read_txn().map_err(EnvError::from)?;
+                for (header_info, block_info) in block_infos_resp {
+                    if archive
+                        .try_get_main_header_info(
+                            &rotxn,
+                            &header_info.block_hash,
+                        )?
+                        .is_some()
+                    {
+                        reached_stored = true;
+                        break;
+                    }
+                    current_block_hash = header_info.prev_block_hash;
+                    current_height = header_info.height.checked_sub(1);
+                    block_infos.push((header_info, block_info));
+                }
             }
-            block_infos.extend(block_infos_resp);
             sync_progress
                 .fetched_headers(block_infos[0].0.height, current_height);
-            if current_block_hash == bitcoin::BlockHash::all_zeros() {
+            if reached_stored
+                || current_block_hash == bitcoin::BlockHash::all_zeros()
+            {
                 break;
-            } else {
-                let rotxn = env.read_txn().map_err(EnvError::from)?;
-                if archive
-                    .try_get_main_header_info(&rotxn, &current_block_hash)?
-                    .is_some()
-                {
-                    break;
-                }
             }
         }
         let tip_height = block_infos[0].0.height;
@@ -951,6 +961,50 @@ mod test {
         )?;
         assert!(available);
         assert_eq!(*mock.max_ancestors.lock(), [19_999]);
+        Ok(())
+    }
+
+    #[test]
+    fn ancestor_walk_stores_only_the_blocks_it_lacks() -> anyhow::Result<()> {
+        let (_temp_dir, env) = temp_env()?;
+        let archive = Archive::new(&env)?;
+        let mock = MockValidator::default();
+        let sync_progress = &mock.sync_progress;
+        let mut client = ValidatorClient::new(mock.clone());
+        let runtime = tokio::runtime::Runtime::new()?;
+        for tip_height in [100, 103] {
+            let available = runtime.block_on(
+                MainchainTask::<MockValidator>::request_ancestor_infos(
+                    &env,
+                    &archive,
+                    &mut client,
+                    sync_progress,
+                    main_header_info(tip_height).block_hash,
+                ),
+            )?;
+            assert!(available);
+        }
+        // The second batch held blocks 103 down to 0, and three of them were new.
+        assert_eq!(
+            serde_json::to_value(sync_progress.get())?,
+            serde_json::json!({
+                "phase": "writing",
+                "done": 3,
+                "total": 3,
+                "tip_height": 103,
+            })
+        );
+        let rotxn = env.read_txn()?;
+        for height in [0, 100, 101, 103] {
+            assert!(
+                archive
+                    .try_get_main_header_info(
+                        &rotxn,
+                        &main_header_info(height).block_hash
+                    )?
+                    .is_some()
+            );
+        }
         Ok(())
     }
 
