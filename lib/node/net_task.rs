@@ -1124,6 +1124,8 @@ impl NetTask {
             crate::types::BlockHash,
             HashMap<Tip, HashSet<SocketAddr>>,
         >::new();
+        // Dials in a row that got no answer, by address.
+        let mut connect_timeouts = HashMap::<SocketAddr, u32>::new();
         // Map associating mainchain task requests with the peer(s) that
         // caused the request, and the request peer state ID
         let mut mainchain_task_request_sources = HashMap::<
@@ -1278,6 +1280,9 @@ impl NetTask {
                                     },
                                 );
                             let () = self.ctxt.net.remove_active_peer(addr);
+                            if received_msg_successfully == Some(true) {
+                                connect_timeouts.remove(&addr);
+                            }
                             // A peer on another network never becomes useful,
                             // so it must not survive into the next start.
                             if err.is_bad_magic() {
@@ -1323,10 +1328,50 @@ impl NetTask {
                                     resolved_peer_addr
                                 });
                             } else if err.is_connect_timeout() {
-                                reconnect_peer_spawner.spawn(async move {
-                                    tokio::time::sleep(RECONNECT_DELAY).await;
-                                    resolved_peer_addr
-                                });
+                                // An address that does not answer is dialed
+                                // again after a wait that doubles each time,
+                                // and after the last try it is forgotten. A
+                                // seed is kept, and dialed at the longest wait.
+                                const MAX_CONNECT_TIMEOUTS: u32 = 8;
+                                const MAX_RECONNECT_DELAY: Duration =
+                                    Duration::from_secs(600);
+                                let timeouts =
+                                    connect_timeouts.entry(addr).or_insert(0);
+                                *timeouts += 1;
+                                let timeouts = *timeouts;
+                                let peer_address = resolved_peer_addr
+                                    .as_peer_address()
+                                    .to_owned();
+                                if timeouts < MAX_CONNECT_TIMEOUTS
+                                    || self.ctxt.net.is_seed_peer(&peer_address)
+                                {
+                                    let delay = RECONNECT_DELAY
+                                        .saturating_mul(
+                                            1 << (timeouts - 1).min(6),
+                                        )
+                                        .min(MAX_RECONNECT_DELAY);
+                                    reconnect_peer_spawner.spawn(async move {
+                                        tokio::time::sleep(delay).await;
+                                        resolved_peer_addr
+                                    });
+                                } else {
+                                    connect_timeouts.remove(&addr);
+                                    let mut rwtxn = self
+                                        .ctxt
+                                        .env
+                                        .write_txn()
+                                        .map_err(EnvError::from)?;
+                                    let _forgotten =
+                                        self.ctxt.net.forget_peer(
+                                            &mut rwtxn,
+                                            &peer_address,
+                                        )?;
+                                    rwtxn.commit().map_err(RwTxnError::from)?;
+                                    tracing::warn!(
+                                        %peer_address,
+                                        "forgot peer: no answer to {timeouts} dials"
+                                    );
+                                }
                             }
                         }
                         PeerConnectionInfo::NeedMainchainAncestors {

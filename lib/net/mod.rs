@@ -24,10 +24,7 @@ use crate::{
     state::State,
     types::{
         AuthorizedTransaction, Network, VERSION, Version,
-        net::{
-            Peer, PeerAddress, PeerConnectionStatus,
-            ResolvedPeerAddress,
-        },
+        net::{Peer, PeerAddress, PeerConnectionStatus, ResolvedPeerAddress},
     },
     util::ErrorChain,
 };
@@ -305,6 +302,7 @@ pub struct Net {
     peer_info_tx:
         mpsc::UnboundedSender<(SocketAddr, Option<PeerConnectionInfo>)>,
     known_peers: DatabaseUnique<SerdeBincode<PeerAddress>, Unit>,
+    network: Network,
     _version: DatabaseUnique<UnitKey, SerdeBincode<Version>>,
 }
 
@@ -462,6 +460,13 @@ impl Net {
         self.known_peers
             .delete(rwtxn, peer_address)
             .map_err(|err| DbError::from(err).into())
+    }
+
+    /// True for an address the network names as a seed. A seed is never forgotten.
+    pub fn is_seed_peer(&self, peer_address: &PeerAddress) -> bool {
+        seed_peer_addrs(self.network)
+            .iter()
+            .any(|seed| PeerAddress::to_owned(seed) == *peer_address)
     }
 
     fn known_peer_addrs(
@@ -622,6 +627,7 @@ impl Net {
             active_peers,
             peer_info_tx,
             known_peers: known_peers.clone(),
+            network,
             _version: version,
         };
         let known_peers = {
