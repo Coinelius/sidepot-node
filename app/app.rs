@@ -795,8 +795,14 @@ impl App {
 }
 
 impl Drop for App {
+    /// `App` is a handle that is cloned freely (every RPC call that runs on another thread takes one), and
+    /// they all share the task that keeps the wallet's coins in step with the chain. Only the last handle
+    /// stops it: stopping it when any clone went away left the wallet blind to coins a later block paid it
+    /// until the node was restarted.
     fn drop(&mut self) {
-        self.task.abort()
+        if Arc::strong_count(&self.task) == 1 {
+            self.task.abort()
+        }
     }
 }
 
