@@ -64,6 +64,18 @@ impl From<node::Error> for Error {
     }
 }
 
+/// Sidepot: tells the wallet which of its coins the waiting transactions spend, so it does not offer
+/// them again. A coin leaves the list when its transaction is in a block or out of the mempool.
+pub fn hold_waiting(node: &Node, wallet: &Wallet) -> Result<(), Error> {
+    let held = node
+        .get_all_transactions()?
+        .iter()
+        .flat_map(|tx| tx.transaction.inputs.iter().map(|(outpoint, _)| *outpoint))
+        .collect();
+    wallet.set_held(held);
+    Ok(())
+}
+
 fn update_wallet(node: &Node, wallet: &Wallet) -> Result<(), Error> {
     tracing::trace!("starting wallet update");
     let addresses = wallet.get_addresses()?;
@@ -76,6 +88,7 @@ fn update_wallet(node: &Node, wallet: &Wallet) -> Result<(), Error> {
         .collect();
     wallet.put_utxos(&utxos)?;
     wallet.spend_utxos(&spent)?;
+    hold_waiting(node, wallet)?;
 
     tracing::debug!("finished wallet update");
     Ok(())

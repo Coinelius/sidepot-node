@@ -69,6 +69,10 @@ pub enum Error {
     NoSeed,
     #[error("not enough funds")]
     NotEnoughFunds,
+    #[error(
+        "not enough funds: {held_sats} sats are held by a transaction waiting for a block, {available_sats} sats can be spent now"
+    )]
+    FundsHeld { held_sats: u64, available_sats: u64 },
     #[error("no transfer destination")]
     NoTransferDestination,
     #[error("utxo does not exist")]
@@ -103,6 +107,9 @@ pub struct Wallet {
     utxos: DatabaseUnique<OutPointKey, SerdeBincode<Output>>,
     stxos: DatabaseUnique<OutPointKey, SerdeBincode<SpentOutput>>,
     _version: DatabaseUnique<UnitKey, SerdeBincode<Version>>,
+    /// Sidepot: the wallet's coins that a transaction waiting for a block spends. They are the wallet's
+    /// until that block, and cannot be spent a second time. Kept in memory, set from the mempool.
+    held: std::sync::Arc<parking_lot::RwLock<HashSet<OutPoint>>>,
 }
 
 impl Wallet {
@@ -186,6 +193,7 @@ impl Wallet {
             utxos,
             stxos,
             _version: version,
+            held: Default::default(),
         };
         let mut txn = wallet.env.write_txn().map_err(EnvError::from)?;
         wallet.recover_legacy_addresses(&mut txn)?;
@@ -479,23 +487,43 @@ impl Wallet {
 
         let mut selected = HashMap::new();
         let mut total = bitcoin::Amount::ZERO;
+        let held = self.held.read();
+        let mut held_total = bitcoin::Amount::ZERO;
         for (outpoint_key, output) in &utxos {
             if output.content.is_withdrawal() {
                 continue;
             }
+            let outpoint: OutPoint = outpoint_key.into();
+            if held.contains(&outpoint) {
+                held_total = held_total
+                    .checked_add(output.get_value())
+                    .ok_or(AmountOverflowError)?;
+                continue;
+            }
             if total > value {
-                break;
+                continue;
             }
             total = total
                 .checked_add(output.get_value())
                 .ok_or(AmountOverflowError)?;
-            let outpoint: OutPoint = outpoint_key.into();
             selected.insert(outpoint, output.clone());
         }
         if total < value {
+            if held_total > bitcoin::Amount::ZERO {
+                return Err(Error::FundsHeld {
+                    held_sats: held_total.to_sat(),
+                    available_sats: total.to_sat(),
+                });
+            }
             return Err(Error::NotEnoughFunds);
         }
         Ok((total, selected))
+    }
+
+    /// Sidepot: names the coins a waiting transaction spends. They stay out of `select_coins` and out of
+    /// the available balance until they are named no longer.
+    pub fn set_held(&self, held: HashSet<OutPoint>) {
+        *self.held.write() = held;
     }
 
     pub fn delete_utxos(&self, outpoints: &[OutPoint]) -> Result<(), Error> {
@@ -550,18 +578,20 @@ impl Wallet {
     pub fn get_balance(&self) -> Result<Balance, Error> {
         let mut balance = Balance::default();
         let txn = self.env.read_txn().map_err(EnvError::from)?;
+        let held = self.held.read();
         let () = self
             .utxos
             .iter(&txn)
             .map_err(DbError::from)?
             .map_err(|err| DbError::from(err).into())
-            .for_each(|(_, utxo)| {
+            .for_each(|(outpoint_key, utxo)| {
                 let value = utxo.get_value();
                 balance.total = balance
                     .total
                     .checked_add(value)
                     .ok_or(AmountOverflowError)?;
-                if !utxo.content.is_withdrawal() {
+                let outpoint: OutPoint = (&outpoint_key).into();
+                if !utxo.content.is_withdrawal() && !held.contains(&outpoint) {
                     balance.available = balance
                         .available
                         .checked_add(value)
@@ -769,6 +799,7 @@ impl Watchable<()> for Wallet {
             utxos,
             stxos,
             _version: _,
+            held: _,
         } = self;
         let watchables = [
             seed.watch().clone(),
@@ -1245,6 +1276,56 @@ mod tests {
             bitcoin::Amount::from_sat(500),
         );
         assert!(matches!(result, Err(Error::AmountOverflow(_))));
+
+        let _unused = std::fs::remove_dir_all(&test_dir);
+        Ok(())
+    }
+
+    #[test]
+    fn test_held_coins_are_not_spent_again() -> anyhow::Result<()> {
+        let (test_dir, wallet, accumulator) =
+            funded_wallet("transfer_held", &[10_000, 4_000])?;
+        let dests = BTreeMap::from([(
+            Address([1u8; 20]),
+            bitcoin::Amount::from_sat(3_000),
+        )]);
+        let fee = bitcoin::Amount::from_sat(500);
+
+        // A transaction that waits for a block holds the coin it spends.
+        let first = wallet.create_transaction_many(&accumulator, &dests, fee)?;
+        let spent: HashSet<OutPoint> =
+            first.inputs.iter().map(|(outpoint, _)| *outpoint).collect();
+        assert_eq!(spent.len(), 1);
+        wallet.set_held(spent.clone());
+        let balance = wallet.get_balance()?;
+        assert_eq!(balance.total.to_sat(), 14_000);
+        assert_eq!(balance.available.to_sat(), 10_000);
+
+        // The next one is built from the other coin.
+        let second =
+            wallet.create_transaction_many(&accumulator, &dests, fee)?;
+        assert!(second.inputs.iter().all(|(o, _)| !spent.contains(o)));
+
+        // With every coin held, the refusal says so.
+        let all = wallet.get_utxos()?.into_keys().collect();
+        wallet.set_held(all);
+        let result = wallet.create_transaction_many(&accumulator, &dests, fee);
+        assert!(matches!(
+            result,
+            Err(Error::FundsHeld {
+                held_sats: 14_000,
+                available_sats: 0
+            })
+        ));
+
+        // Its block came, or it left the mempool: the coins are free again.
+        wallet.set_held(HashSet::new());
+        assert_eq!(wallet.get_balance()?.available.to_sat(), 14_000);
+        assert!(
+            wallet
+                .create_transaction_many(&accumulator, &dests, fee)
+                .is_ok()
+        );
 
         let _unused = std::fs::remove_dir_all(&test_dir);
         Ok(())

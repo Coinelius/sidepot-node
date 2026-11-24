@@ -163,7 +163,9 @@ impl rpc_api::node::PrivateRpcServer for RpcServerImpl<true> {
     }
 
     async fn remove_from_mempool(&self, txid: Txid) -> RpcResult<()> {
-        self.app.node.remove_from_mempool(txid).map_err(custom_err)
+        self.app.node.remove_from_mempool(txid).map_err(custom_err)?;
+        crate::app::hold_waiting(&self.app.node, &self.app.wallet)
+            .map_err(custom_err)
     }
 
     async fn stop(&self) {
@@ -600,6 +602,8 @@ impl<const ENABLE_PRIVATE_API: bool> rpc_api::node::RpcServer
 #[async_trait]
 impl rpc_api::wallet::RpcServer for RpcServerImpl<true> {
     async fn balance(&self) -> RpcResult<Balance> {
+        crate::app::hold_waiting(&self.app.node, &self.app.wallet)
+            .map_err(custom_err)?;
         self.app.wallet.get_balance().map_err(custom_err)
     }
 
