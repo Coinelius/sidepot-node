@@ -245,7 +245,7 @@ pub enum Command {
 #[command(name = "sidepot-node-cli", author, version = concat!("0.1.2 (on Thunder ", env!("CARGO_PKG_VERSION"), ")"), about, long_about = None)]
 pub struct Cli {
     /// Base URL used for requests to the RPC server.
-    #[arg(default_value = "http://localhost:6009", long)]
+    #[arg(default_value = "http://localhost:6088", long)]
     pub rpc_url: url::Url,
 
     #[arg(long, help = "Timeout for RPC requests in seconds (default: 60)")]
