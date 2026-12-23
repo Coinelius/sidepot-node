@@ -1,5 +1,6 @@
 # Builds the Sidepot node for Linux, Windows and macOS and attaches the archives to a GitHub release.
 # Runs for a tag named sidepot-v<version>, or by hand (then it only uploads the archives as build artifacts).
+# By hand with intel_mac_tag set, it builds only the Intel Mac archive of that tag, on an Intel Mac.
 name: Sidepot release
 
 on:
@@ -7,12 +8,18 @@ on:
     tags:
       - 'sidepot-v*'
   workflow_dispatch:
+    inputs:
+      intel_mac_tag:
+        description: Build only the Intel Mac archive of this tag (sidepot-v<version>)
+        required: false
+        default: ""
 
 env:
   CARGO_TERM_COLOR: always
 
 jobs:
   build:
+    if: ${{ !inputs.intel_mac_tag }}
     strategy:
       fail-fast: false
       matrix:
@@ -38,13 +45,14 @@ jobs:
     permissions:
       contents: write
     timeout-minutes: 45
-    steps:
+    steps: &build_steps
       - name: Install the Windows cross-compiler
         if: ${{ matrix.target == 'x86_64-pc-windows-gnu' }}
         run: sudo apt-get update && sudo apt-get install -y mingw-w64
 
       - uses: actions/checkout@v6
         with:
+          ref: ${{ inputs.intel_mac_tag && format('refs/tags/{0}', inputs.intel_mac_tag) || github.ref }}
           submodules: recursive
 
       - name: Install the pinned Rust toolchain
@@ -64,9 +72,12 @@ jobs:
 
       - name: Pack the archive
         shell: bash
+        env:
+          INTEL_MAC_TAG: ${{ inputs.intel_mac_tag }}
         run: |
           version="${GITHUB_REF_NAME#sidepot-}"
           case "$GITHUB_REF" in refs/tags/*) ;; *) version="dev-${GITHUB_SHA::8}" ;; esac
+          if [ -n "$INTEL_MAC_TAG" ]; then version="${INTEL_MAC_TAG#sidepot-}"; fi
           name="sidepot-node-${version}-${{ matrix.target }}"
           mkdir "$name"
           cp "target/${{ matrix.target }}/release/sidepot-node${{ matrix.suffix }}" \
@@ -94,3 +105,18 @@ jobs:
             ${{ env.ARCHIVE }}.sha256
           fail_on_unmatched_files: true
           prerelease: ${{ contains(github.ref_name, '-') && contains(github.ref_name, 'rc') }}
+
+  intel_mac:
+    if: ${{ inputs.intel_mac_tag }}
+    strategy:
+      matrix:
+        include:
+          - target: x86_64-apple-darwin
+            suffix: ""
+            rustflags: ""
+    name: Rebuild (${{ matrix.target }})
+    runs-on: macos-15-intel
+    permissions:
+      contents: read
+    timeout-minutes: 45
+    steps: *build_steps
