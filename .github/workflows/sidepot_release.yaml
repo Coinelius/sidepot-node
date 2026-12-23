@@ -1,6 +1,6 @@
 # Builds the Sidepot node for Linux, Windows and macOS and attaches the archives to a GitHub release.
 # Runs for a tag named sidepot-v<version>, or by hand (then it only uploads the archives as build artifacts).
-# By hand with intel_mac_tag set, it builds only the Intel Mac archive of that tag, on an Intel Mac.
+# By hand with intel_mac_tag set, it builds only the Intel Mac archive of that tag.
 name: Sidepot release
 
 on:
@@ -115,7 +115,7 @@ jobs:
             suffix: ""
             rustflags: ""
     name: Rebuild (${{ matrix.target }})
-    runs-on: macos-15-intel
+    runs-on: macos-15
     permissions:
       contents: read
     timeout-minutes: 45
