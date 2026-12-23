@@ -85,8 +85,34 @@ fn account_json(
 
 /// Sidepot: the game run on to the L1 tip the enforcer reports, for showing moves before a Sidepot block has
 /// processed them. `None` if it cannot be worked out just now (the tip's data has not been stored yet).
-async fn game_preview(app: &App) -> Option<sidepot_core::Game> {
-    app.game_view().await.ok().map(|view| view.preview)
+async fn game_preview(app: &App) -> RpcResult<Option<sidepot_core::Game>> {
+    Ok(game_view_soon(app).await?.ok().map(|view| view.preview))
+}
+
+/// Sidepot: the game view, or an error that says how far along the node is if it is still reading eCash
+/// blocks. Reading them can take many minutes, longer than a caller waits.
+async fn game_view_soon(
+    app: &App,
+) -> RpcResult<Result<crate::play::GameView, crate::app::Error>> {
+    use thunder::types::MainchainSyncPhase as Phase;
+    const PATIENCE: std::time::Duration = std::time::Duration::from_secs(10);
+    if let Ok(view) = tokio::time::timeout(PATIENCE, app.game_view()).await {
+        return Ok(view);
+    }
+    let progress = app.node.mainchain_sync_progress();
+    let (done, total) = (progress.done, progress.total);
+    Err(custom_err_msg(match progress.phase {
+        Phase::Idle => "waiting for the eCash source to answer".to_owned(),
+        Phase::Headers => {
+            format!("catching up: {done} of {total} eCash headers read")
+        }
+        Phase::Writing => {
+            format!("catching up: {done} of {total} eCash blocks stored")
+        }
+        Phase::State => {
+            format!("catching up: {done} of {total} eCash blocks connected")
+        }
+    }))
 }
 
 #[derive(Clone)]
@@ -501,7 +527,7 @@ impl<const ENABLE_PRIVATE_API: bool> rpc_api::node::RpcServer
     }
 
     async fn game_state(&self) -> RpcResult<serde_json::Value> {
-        let view = self.app.game_view().await.ok();
+        let view = game_view_soon(&self.app).await?.ok();
         let preview = view.as_ref().map(|view| view.preview.clone());
         // Before the first Sidepot block there is no stored game: report the opening one.
         let Some(game) = self
@@ -555,7 +581,7 @@ impl<const ENABLE_PRIVATE_API: bool> rpc_api::node::RpcServer
             .ok_or_else(|| {
                 custom_err_msg("an account key is 64 hex characters")
             })?;
-        let preview = game_preview(&self.app).await;
+        let preview = game_preview(&self.app).await?;
         let Some(game) = self
             .app
             .node
@@ -749,7 +775,8 @@ impl rpc_api::wallet::RpcServer for RpcServerImpl<true> {
             .spawn_pinned(move || async move {
                 let key =
                     app.wallet.game_account_key().map_err(custom_err)?;
-                let view = app.game_view().await.map_err(custom_err)?;
+                let view =
+                    game_view_soon(&app).await?.map_err(custom_err)?;
                 let mut account = serde_json::to_value(
                     view.confirmed_account().unwrap_or_default(),
                 )

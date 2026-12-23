@@ -22,6 +22,7 @@ use tokio::{
 
 use crate::{
     archive::{self, Archive},
+    game::MainGameData,
     node::error::mainchain_task::{self as error, Error},
     types::{
         BmmResult, MainchainSyncPhase, MainchainSyncProgress,
@@ -35,6 +36,9 @@ use crate::{
     },
     util::ErrorChain,
 };
+
+/// How many L1 blocks of the game are read and stored in one go while catching up.
+const GAME_BLOCKS_PER_WRITE: usize = 60;
 
 /// Request data from the mainchain node
 #[derive(Clone, Copy, Debug, Eq, Hash, PartialEq)]
@@ -255,16 +259,46 @@ where
         tracing::trace!(%block_hash, "storing ancestor headers/info");
         sync_progress.start_writing(tip_height, block_infos.len() as u32);
         task::block_in_place(|| {
-            // The game's view of each block, read from the L1 node before the write transaction opens.
-            let game_data = block_infos
-                .iter()
-                .map(|(header_info, _)| {
-                    Archive::fetch_main_game_data(header_info)
-                })
-                .collect::<Result<Vec<_>, _>>()?;
+            Self::store_block_infos(
+                env,
+                archive,
+                sync_progress,
+                block_infos,
+                crate::game::config().map(|config| config.start_height),
+                crate::game::fetch_concurrency(),
+                Archive::fetch_main_game_data,
+            )
+        })?;
+        tracing::trace!(%block_hash, "stored ancestor headers/info");
+        Ok(true)
+    }
+
+    /// Stores blocks, given oldest first. Those from `game_start` on each cost a read of the whole L1 block
+    /// (`fetch`), so they are stored a few at a time: a node stopped on the way, or one whose L1 source fails,
+    /// goes on from the last ones stored. Oldest first, so that a stored block always has its ancestors stored.
+    fn store_block_infos(
+        env: &sneed::Env<heed::WithoutTls>,
+        archive: &Archive,
+        sync_progress: &SyncProgress,
+        mut block_infos: Vec<(mainchain::BlockHeaderInfo, mainchain::BlockInfo)>,
+        game_start: Option<u32>,
+        concurrency: usize,
+        fetch: impl Fn(
+            &BlockHeaderInfo,
+        ) -> Result<Option<MainGameData>, archive::Error>
+        + Sync,
+    ) -> Result<(), error::RequestAncestorInfos> {
+        let before_game = block_infos.partition_point(|(header_info, _)| {
+            game_start.is_none_or(|start| header_info.height < start)
+        });
+        let mut game_blocks = block_infos.split_off(before_game).into_iter();
+        let mut chunk = block_infos;
+        loop {
+            // The game's view of each block, read from the L1 source before the write transaction opens.
+            let game_data = Self::fetch_all(&chunk, concurrency, &fetch)?;
             let mut rwtxn = env.write_txn().map_err(EnvError::from)?;
             for ((header_info, block_info), game_data) in
-                block_infos.into_iter().zip(game_data)
+                chunk.into_iter().zip(game_data)
             {
                 let () =
                     archive.put_main_header_info(&mut rwtxn, &header_info)?;
@@ -283,9 +317,44 @@ where
                 sync_progress.wrote_headers(1);
             }
             rwtxn.commit().map_err(RwTxnError::from)?;
-            tracing::trace!(%block_hash, "stored ancestor headers/info");
-            Ok(true)
-        })
+            chunk = game_blocks.by_ref().take(GAME_BLOCKS_PER_WRITE).collect();
+            if chunk.is_empty() {
+                return Ok(());
+            }
+        }
+    }
+
+    /// `fetch` for each block, in order, with up to `concurrency` running at the same time.
+    fn fetch_all(
+        blocks: &[(mainchain::BlockHeaderInfo, mainchain::BlockInfo)],
+        concurrency: usize,
+        fetch: &(
+             impl Fn(
+            &BlockHeaderInfo,
+        ) -> Result<Option<MainGameData>, archive::Error>
+             + Sync
+         ),
+    ) -> Result<Vec<Option<MainGameData>>, archive::Error> {
+        if concurrency <= 1 || blocks.len() > GAME_BLOCKS_PER_WRITE {
+            return blocks.iter().map(|(info, _)| fetch(info)).collect();
+        }
+        let mut game_data = Vec::with_capacity(blocks.len());
+        for group in blocks.chunks(concurrency) {
+            let results: Vec<_> = std::thread::scope(|scope| {
+                let reads: Vec<_> = group
+                    .iter()
+                    .map(|(info, _)| scope.spawn(move || fetch(info)))
+                    .collect();
+                reads
+                    .into_iter()
+                    .map(|read| read.join().expect("an L1 read panicked"))
+                    .collect()
+            });
+            for result in results {
+                game_data.push(result?);
+            }
+        }
+        Ok(game_data)
     }
 
     /// Sync mainchain state to the specified mainchain tip.
@@ -822,6 +891,7 @@ mod test {
     use super::{MainchainTask, SyncProgress};
     use crate::{
         archive::{Archive, test::main_header_info},
+        game::MainGameData,
         types::{
             MainchainSyncPhase, MainchainSyncProgress,
             proto::{
@@ -1004,6 +1074,74 @@ mod test {
                     )?
                     .is_some()
             );
+        }
+        Ok(())
+    }
+
+    #[test]
+    fn an_interrupted_catch_up_goes_on_where_it_stopped() -> anyhow::Result<()>
+    {
+        const GAME_START: u32 = 50;
+        const TIP: u32 = 249;
+        const FAILS_AT: u32 = 180;
+        let (_temp_dir, env) = temp_env()?;
+        let archive = Archive::new(&env)?;
+        let progress = SyncProgress::default();
+        let infos = |from: u32| {
+            (from..=TIP)
+                .map(|height| (main_header_info(height), Default::default()))
+                .collect::<Vec<_>>()
+        };
+        let stored = |height| -> anyhow::Result<bool> {
+            let rotxn = env.read_txn()?;
+            let hash = main_header_info(height).block_hash;
+            Ok(archive.try_get_main_header_info(&rotxn, &hash)?.is_some())
+        };
+        let data = |height| MainGameData {
+            n_tx: height,
+            ..Default::default()
+        };
+        let first = MainchainTask::<MockValidator>::store_block_infos(
+            &env,
+            &archive,
+            &progress,
+            infos(0),
+            Some(GAME_START),
+            6,
+            |info| match info.height {
+                FAILS_AT => Err(crate::archive::Error::NoMainHeight(
+                    info.block_hash,
+                )),
+                height if height < GAME_START => Ok(None),
+                height => Ok(Some(data(height))),
+            },
+        );
+        assert!(first.is_err());
+        // Two whole groups of 60 from the game's start were stored, and nothing past them.
+        assert!(stored(169)?);
+        assert!(!stored(170)?);
+
+        let reads = Mutex::new(Vec::new());
+        MainchainTask::<MockValidator>::store_block_infos(
+            &env,
+            &archive,
+            &progress,
+            infos(170),
+            Some(GAME_START),
+            6,
+            |info| {
+                reads.lock().push(info.height);
+                Ok(Some(data(info.height)))
+            },
+        )?;
+        let mut reads = reads.into_inner();
+        reads.sort_unstable();
+        assert_eq!(reads, (170..=TIP).collect::<Vec<_>>());
+        // Reads that ran side by side were each stored under their own block.
+        let rotxn = env.read_txn()?;
+        for height in GAME_START..=TIP {
+            let hash = main_header_info(height).block_hash;
+            assert_eq!(archive.get_main_game_data(&rotxn, &hash)?, data(height));
         }
         Ok(())
     }

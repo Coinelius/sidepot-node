@@ -248,9 +248,55 @@ pub fn fetch(
 ) -> Result<MainGameData, FetchError> {
     let config = config().ok_or(FetchError::NoConfig)?;
     match &config.l1_esplora_url {
-        Some(esplora) => fetch_esplora(esplora, block_hash),
+        Some(esplora) => retry_esplora(ESPLORA_RETRY_DELAYS, || {
+            fetch_esplora(esplora, block_hash)
+        }),
         None => fetch_rpc(config, block_hash),
     }
+}
+
+/// How many L1 blocks to read at the same time: several from an Esplora server, where each read is mostly
+/// waiting on the network, and one from an L1 node.
+pub fn fetch_concurrency() -> usize {
+    match config() {
+        Some(config) if config.l1_esplora_url.is_some() => 6,
+        _ => 1,
+    }
+}
+
+/// How long to wait before each new try of a failed Esplora read.
+const ESPLORA_RETRY_DELAYS: &[Duration] = &[
+    Duration::from_secs(1),
+    Duration::from_secs(3),
+    Duration::from_secs(9),
+];
+
+/// Tries `read` again when a request to the Esplora server failed. A block that fails its checks is not asked
+/// for again.
+fn retry_esplora<T>(
+    delays: &[Duration],
+    read: impl Fn() -> Result<T, FetchError>,
+) -> Result<T, FetchError> {
+    for delay in delays {
+        match read() {
+            Err(err @ FetchError::Esplora { .. }) => {
+                tracing::debug!("{err}; trying again in {delay:?}");
+                std::thread::sleep(*delay);
+            }
+            result => return result,
+        }
+    }
+    read()
+}
+
+/// Keeps connections to the Esplora server open between reads.
+fn esplora_agent() -> &'static ureq::Agent {
+    static AGENT: OnceLock<ureq::Agent> = OnceLock::new();
+    AGENT.get_or_init(|| {
+        ureq::AgentBuilder::new()
+            .max_idle_connections_per_host(6)
+            .build()
+    })
 }
 
 /// Reads one L1 block from the L1 node. Needs the block's undo data (an unpruned node), for transaction fees.
@@ -302,7 +348,8 @@ fn fetch_esplora(
         what,
     };
     let get = |path: String| {
-        ureq::get(&format!("{base}{path}"))
+        esplora_agent()
+            .get(&format!("{base}{path}"))
             .timeout(Duration::from_secs(120))
             .call()
             .map_err(|e| FetchError::Esplora {
@@ -933,6 +980,34 @@ mod test {
 
     /// The block's game deposits are credited after its L1 batches, in order, and the game hash commits to
     /// them; a later block's L1 batches can spend them.
+    #[test]
+    fn a_failed_esplora_read_is_tried_again() {
+        let failing = |failures: u32, malformed: bool| {
+            let tries = std::cell::Cell::new(0);
+            let result = super::retry_esplora(&[super::Duration::ZERO; 3], || {
+                tries.set(tries.get() + 1);
+                if tries.get() > failures {
+                    Ok(())
+                } else if malformed {
+                    Err(super::FetchError::Malformed {
+                        block_hash: bitcoin::BlockHash::all_zeros(),
+                        what: "test",
+                    })
+                } else {
+                    Err(super::FetchError::Esplora {
+                        path: String::new(),
+                        message: String::new(),
+                    })
+                }
+            });
+            (result.is_ok(), tries.get())
+        };
+        assert_eq!(failing(0, false), (true, 1));
+        assert_eq!(failing(3, false), (true, 4));
+        assert_eq!(failing(4, false), (false, 4));
+        assert_eq!(failing(1, true), (false, 1));
+    }
+
     #[test]
     fn coin_deposits_are_credited_after_the_l1_batches() -> anyhow::Result<()> {
         let fixture = Fixture::new("game-coin-deposits-credited")?;
