@@ -102,7 +102,7 @@ static DEFAULT_DATA_DIR: LazyLock<Option<PathBuf>> =
 
 /// Sidepot's own version, beside the Thunder version it is built on.
 const SIDEPOT_VERSION: &str =
-    concat!("0.2.4-rc1 (on Thunder ", env!("CARGO_PKG_VERSION"), ")");
+    concat!("0.2.4 (on Thunder ", env!("CARGO_PKG_VERSION"), ")");
 
 /// Sidepot: the eCash mainnet height at which the 0.2.0 rules begin (coin deposits, and the key price step by
 /// blocks left). Every mainnet node must agree on it.
